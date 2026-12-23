@@ -18,7 +18,11 @@ FJOB = {
         "namespace": "ns",
         "creationTimestamp": "2026-11-10T08:00:00Z",
     },
-    "spec": {"owner": "alice", "shutdown": "Stop"},
+    "spec": {
+        "owner": "alice",
+        "shutdown": "Stop",
+        "executionEngine": {"forge": {"project": "testproj/llmd"}},
+    },
     "status": {
         "phase": "Running",
         "cluster": "cluster-1",
@@ -128,6 +132,7 @@ class TestFJobMapping:
         assert job.dashboard_url == "https://tekton/job-a"
         assert job.shutdown is Shutdown.STOP
         assert job.created_at == datetime(2026, 11, 10, 8, 0, tzinfo=UTC)
+        assert job.project == "testproj/llmd"
 
     def test_missing_optional_fields_map_to_none(self):
         bare = {
@@ -144,6 +149,23 @@ class TestFJobMapping:
         assert job.dashboard_url is None
         assert job.shutdown is None
         assert job.created_at is None
+        assert job.project is None
+
+    def test_project_comes_from_whichever_engine_config_carries_it(self):
+        cr = {
+            "metadata": {"name": "job-c", "namespace": "ns"},
+            "spec": {
+                "executionEngine": {
+                    "other": {"not-project": 1},
+                    "forge": {"project": "p"},
+                }
+            },
+            "status": {"phase": "Running"},
+        }
+        api = RecordingApi(list_result={"items": [cr]})
+        client = KubeClusterClient(custom_objects=api, core=None)
+        (job,) = client.list_fjobs("ns")
+        assert job.project == "p"
 
     def test_get_fjob_returns_none_on_404(self):
         client = KubeClusterClient(custom_objects=RecordingApi(), core=None)

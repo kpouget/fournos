@@ -222,6 +222,17 @@ class KubeClusterClient:
         status = cr.get("status", {}) or {}
         phase = status.get("phase")
         shutdown = spec.get("shutdown")
+        engine = spec.get("executionEngine") or {}
+        # executionEngine's top-level key is the engine name (e.g. forge);
+        # its value is the engine-specific config, which carries `project`
+        project = next(
+            (
+                cfg.get("project")
+                for cfg in engine.values()
+                if isinstance(cfg, dict) and cfg.get("project") is not None
+            ),
+            None,
+        )
         return FJob(
             name=meta.get("name", ""),
             namespace=meta.get("namespace", ""),
@@ -232,6 +243,8 @@ class KubeClusterClient:
             dashboard_url=status.get("dashboardURL"),
             created_at=_parse_timestamp(meta.get("creationTimestamp")),
             shutdown=Shutdown(shutdown) if shutdown else None,
+            project=project,
+            clusterless=bool(spec.get("clusterless")),
         )
 
     @staticmethod

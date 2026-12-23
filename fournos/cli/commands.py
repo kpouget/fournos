@@ -22,6 +22,7 @@ from .model import (
     ExecutionPod,
     FailureReason,
     FJob,
+    FJobFilters,
     FJobRow,
     LogStream,
     PodPhase,
@@ -104,6 +105,7 @@ def list_fjob_rows(
     *,
     all_jobs: bool = False,
     owner_filter: str | None = None,
+    filters: FJobFilters | None = None,
 ) -> list[FJobRow] | CommandFailed:
     owner = _resolve_owner_filter(invocation, all_jobs, owner_filter)
     if isinstance(owner, CommandFailed):
@@ -112,6 +114,8 @@ def list_fjob_rows(
     jobs = cluster.list_fjobs(namespace)
     if owner is not None:
         jobs = [job for job in jobs if job.owner == owner]
+    if filters is not None and not filters.is_empty:
+        jobs = [job for job in jobs if filters.matches(job)]
     return [FJobRow(invocation=invocation, job=job) for job in jobs]
 
 
@@ -122,11 +126,18 @@ def get_fjob_row(
     cluster: ClusterClient,
     invocation: Invocation,
     name: str,
+    *,
+    filters: FJobFilters | None = None,
 ) -> FJobRow | CommandFailed:
-    """Single-job get — mirrors `oc get fjob <name>`: no owner filtering."""
+    """Single-job get — mirrors `oc get fjob <name>`: no owner filtering.
+
+    Filter flags apply their predicates here too: a named job that does not
+    match them is reported as not found, like a label selector would."""
     namespace = invocation.resolved_namespace
     job = cluster.get_fjob(namespace, name)
-    if job is None:
+    if job is None or (
+        filters is not None and not filters.is_empty and not filters.matches(job)
+    ):
         return CommandFailed(
             invocation,
             FailureReason.FJOB_NOT_FOUND,

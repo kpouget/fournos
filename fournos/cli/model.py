@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from fournos.core.constants import Phase, Shutdown
+from fournos.core.constants import CLUSTERLESS_CLUSTER, Phase, Shutdown
 
 if TYPE_CHECKING:
     from fournos.cli.invocation import Invocation
@@ -38,6 +38,11 @@ class FailureReason(StrEnum):
     CLUSTER_ERROR = "cluster-error"
 
 
+CLUSTERLESS = "-"
+"""``--cluster=-`` selects clusterless jobs (spec.clusterless, or the
+``[clusterless]`` status.cluster sentinel set when they're Admitted)."""
+
+
 class ConfirmationAction(StrEnum):
     SHUTDOWN = "shutdown"
     DELETE = "delete"
@@ -54,6 +59,57 @@ class FJob:
     dashboard_url: str | None = None
     created_at: datetime | None = None
     shutdown: Shutdown | None = None
+    project: str | None = None  # spec.executionEngine.<engine>.project
+    clusterless: bool = False  # spec.clusterless
+
+
+def _is_clusterless(job: FJob) -> bool:
+    """A clusterless job either carries the status.cluster sentinel (set at
+    Admitted, shown as "[clusterless]" in the listing) or hasn't been
+    admitted yet (spec.clusterless with no status.cluster)."""
+    return job.clusterless or job.cluster == CLUSTERLESS_CLUSTER
+
+
+@dataclass(frozen=True)
+class FJobFilters:
+    """Narrowing filters for get fjobs — specs/fournos-cli.allium.
+
+    Every field is optional; an empty FJobFilters matches every job. Filters
+    compose with (never replace) the owner scope: ``--running`` keeps the
+    default mine scope unless ``--all`` opts out.
+    """
+
+    phases: frozenset[JobPhase] = frozenset()
+    clusters: tuple[str, ...] = ()
+    since: datetime | None = None
+    project: str | None = None
+
+    @property
+    def is_empty(self) -> bool:
+        return (
+            not self.phases
+            and not self.clusters
+            and self.since is None
+            and self.project is None
+        )
+
+    def matches(self, job: FJob) -> bool:
+        if self.phases and job.phase not in self.phases:
+            return False
+        if self.clusters:
+            named = {c for c in self.clusters if c != CLUSTERLESS}
+            wants_clusterless = CLUSTERLESS in self.clusters
+            if job.cluster not in named and not (
+                wants_clusterless and _is_clusterless(job)
+            ):
+                return False
+        if self.since is not None and (
+            job.created_at is None or job.created_at < self.since
+        ):
+            return False
+        if self.project is not None and job.project != self.project:
+            return False
+        return True
 
 
 @dataclass

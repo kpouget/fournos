@@ -11,7 +11,7 @@ import logging
 
 from kubernetes import client
 
-from fournos.core.constants import Phase
+from fournos.core.constants import CLUSTERLESS_CLUSTER, Phase
 from fournos.core.kueue import ClusterPoolError, is_retryable_api_error
 from fournos.core.labels import job_annotations, job_labels
 from fournos.core.resolve import ResolveClient
@@ -412,7 +412,7 @@ def reconcile_resolving(spec, name, status, patch, body):
     if clusterless:
         # Skip Kueue entirely for clusterless jobs - go directly to Admitted phase
         patch.status["phase"] = Phase.ADMITTED
-        patch.status["cluster"] = "[clusterless]"
+        patch.status["cluster"] = CLUSTERLESS_CLUSTER
         patch.status["message"] = "Clusterless job ready for execution"
         set_condition(
             patch,

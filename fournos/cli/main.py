@@ -1,6 +1,7 @@
 """Console entry point — ``fournos`` command.
 
-  fournos get fjobs [--all | --owner OWNER] [-n NAMESPACE]
+  fournos get fjob[s] [FJOB] [--all | --owner OWNER] [-n NAMESPACE]
+      [--PHASE]... [--cluster NAME]... [--since today|2d|12h] [--project NAME]
   fournos get pods [FJOB] [--all | --owner OWNER] [-n NAMESPACE]
   fournos logs FJOB [-C POD] [-f]
   fournos stop FJOB [--yes]
@@ -8,7 +9,10 @@
   fournos delete FJOB [--yes]
 
 FJOB arguments accept a bare name or a ``fjob/name`` prefix; ``logs`` also
-accepts ``pod/<name>`` to stream one pod directly.
+accepts ``pod/<name>`` to stream one pod directly. ``get fjob`` and
+``get fjobs`` are the same command; phase flags are one per phase
+(``--running``, ``--failed``, ...) and combine; ``--cluster=-`` selects
+jobs without an assigned cluster.
 """
 
 from __future__ import annotations
@@ -17,11 +21,13 @@ import argparse
 import getpass
 import json
 import os
+import re
 import sys
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
+import urllib3
 import yaml
 from kubernetes.client import ApiException
 from kubernetes.config import ConfigException
@@ -42,9 +48,10 @@ from fournos.cli.model import (
     CommandFailed,
     ConfirmationPrompt,
     FailureReason,
+    FJobFilters,
     LogStream,
 )
-from fournos.core.constants import Shutdown
+from fournos.core.constants import Phase, Shutdown
 
 DEFAULT_CONFIG_FILE = Path.home() / ".config" / "fournos" / "fournos-cli.yaml"
 WATCH_INTERVAL_SEC = 2
@@ -180,9 +187,25 @@ def _watch_loop(refresh) -> int:
         return 0
 
 
+def _fjob_filters(args) -> FJobFilters | None:
+    """The narrowing flags of one get fjobs invocation, as one value.
+
+    None when no filter flag was given (an empty FJobFilters would match
+    everything too, but the spec models filters as optional).
+    """
+    filters = FJobFilters(
+        phases=frozenset(args.phases or ()),
+        clusters=tuple(args.cluster or ()),
+        since=args.since,
+        project=args.project,
+    )
+    return None if filters.is_empty else filters
+
+
 def _run_get_fjobs(args) -> int:
     invocation = _build_invocation(args)
     cluster = KubeClusterClient(invocation.resolved_kubeconfig)
+    filters = _fjob_filters(args)
 
     if args.fjob:
         # single-job get: no owner filtering, mirrors `oc get fjob <name>`
@@ -191,7 +214,7 @@ def _run_get_fjobs(args) -> int:
             return _fail(name)
 
         def refresh() -> int:
-            row = get_fjob_row(cluster, invocation, name)
+            row = get_fjob_row(cluster, invocation, name, filters=filters)
             if isinstance(row, CommandFailed):
                 return _fail(row)
             _print_fjob_rows([row])
@@ -201,7 +224,11 @@ def _run_get_fjobs(args) -> int:
 
         def refresh() -> int:
             rows = list_fjob_rows(
-                cluster, invocation, all_jobs=args.all, owner_filter=args.owner
+                cluster,
+                invocation,
+                all_jobs=args.all,
+                owner_filter=args.owner,
+                filters=filters,
             )
             if isinstance(rows, CommandFailed):
                 return _fail(rows)
@@ -346,6 +373,59 @@ def _fail(failure: CommandFailed) -> int:
 # -- wiring --------------------------------------------------------------------
 
 
+_SINCE_RE = re.compile(r"(\d+)([dhms])")
+_SINCE_UNITS = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds"}
+
+
+def _parse_since(raw: str) -> datetime:
+    """--since grammar: ``today`` (local midnight) or ``<N><d|h|m|s>``."""
+    value = raw.strip().lower()
+    now = datetime.now().astimezone()
+    if value == "today":
+        return now.replace(hour=0, minute=0, second=0, microsecond=0)
+    match = _SINCE_RE.fullmatch(value)
+    if match is not None:
+        count = int(match[1])
+        return now - timedelta(**{_SINCE_UNITS[match[2]]: count})
+    raise argparse.ArgumentTypeError(
+        f"invalid value {raw!r}: use 'today' or <N><d|h|m|s> (e.g. 2d, 12h)"
+    )
+
+
+def _add_fjob_filters(parser: argparse.ArgumentParser) -> None:
+    """The get fjob[s] narrowing flags — FJobFilters in model.py."""
+    for phase in Phase:
+        parser.add_argument(
+            f"--{phase.value.lower()}",
+            dest="phases",
+            action="append_const",
+            const=phase,
+            help=f"only {phase.value} jobs",
+        )
+    parser.add_argument(
+        "--cluster",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help="only jobs on this cluster (repeatable); '-' for clusterless "
+        "jobs",
+    )
+    parser.add_argument(
+        "--since",
+        type=_parse_since,
+        default=None,
+        metavar="today|2d|12h",
+        help="only jobs created after this point ('today' = local midnight, "
+        "or <N><d|h|m|s> ago)",
+    )
+    parser.add_argument(
+        "--project",
+        default=None,
+        metavar="NAME",
+        help="only jobs of this execution-engine project",
+    )
+
+
 def _add_common_flags(parser: argparse.ArgumentParser, top_level: bool = False) -> None:
     """Common flags, accepted both before and after the subcommand (like oc).
 
@@ -384,7 +464,7 @@ def build_parser() -> argparse.ArgumentParser:
     get = sub.add_parser("get", help="list jobs or pods")
     get_sub = get.add_subparsers(dest="resource", required=True)
 
-    fjobs = get_sub.add_parser("fjobs", help="list FournosJobs")
+    fjobs = get_sub.add_parser("fjobs", help="list FournosJobs", aliases=["fjob"])
     fjobs.add_argument(
         "fjob", nargs="?", help="show a single FournosJob (no owner filtering)"
     )
@@ -397,6 +477,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="refresh the listing until interrupted",
     )
+    _add_fjob_filters(fjobs)
     _add_common_flags(fjobs)
     fjobs.set_defaults(func=_run_get_fjobs)
 
@@ -472,6 +553,27 @@ def _api_error(args: argparse.Namespace, exc: ApiException) -> int:
     return _fail(CommandFailed(invocation, reason, hint=_api_message(exc)))
 
 
+def _connection_error(args: argparse.Namespace, exc: Exception) -> int:
+    """An unreachable cluster (VPN down, DNS failure, ...) — one line, no traceback."""
+    invocation = _build_invocation(args)
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, urllib3.exceptions.NameResolutionError):
+        detail = "name resolution failed"
+    elif isinstance(reason, urllib3.exceptions.TimeoutError):
+        detail = "connection timed out"
+    elif reason is not None and str(reason).strip():
+        detail = str(reason).strip()
+    else:
+        detail = ""
+    host = getattr(getattr(exc, "pool", None), "host", None)
+    target = f" '{host}'" if host else ""
+    hint = f"cannot reach the cluster API server{target}"
+    if detail:
+        hint += f" ({detail})"
+    hint += "; check your network/VPN connection"
+    return _fail(CommandFailed(invocation, FailureReason.CLUSTER_ERROR, hint=hint))
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -480,6 +582,10 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     except ApiException as exc:
         return _api_error(args, exc)
+    except urllib3.exceptions.HTTPError as exc:
+        # DNS failure, refused connection, timeout, mid-stream disconnect:
+        # urllib3 escapes the kubernetes client raw, nothing wraps it
+        return _connection_error(args, exc)
     except ConfigException as exc:
         invocation = _build_invocation(args)
         return _fail(

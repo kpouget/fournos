@@ -31,6 +31,8 @@ def make_fjob(
     phase: JobPhase = JobPhase.RUNNING,
     **overrides,
 ) -> FJob:
+    from datetime import UTC, datetime, timedelta
+
     fields = {
         "name": name,
         "namespace": namespace,
@@ -39,6 +41,7 @@ def make_fjob(
         "cluster": "cluster-1",
         "pipeline_run": f"{name}-pr",
         "dashboard_url": f"https://tekton/{name}",
+        "created_at": datetime.now(UTC) - timedelta(hours=1),
     }
     fields.update(overrides)
     return FJob(**fields)

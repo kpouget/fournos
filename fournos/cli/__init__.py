@@ -1,7 +1,7 @@
 """fournos CLI — lookup and lifecycle commands for FournosJobs.
 
 Public surface (see specs/fournos-cli.allium):
-  - domain types: FJob, ExecutionPod, FJobRow, PodRow, LogStream,
+  - domain types: FJob, FJobFilters, ExecutionPod, FJobRow, PodRow, LogStream,
     ConfirmationPrompt, DeletionApplied, CommandFailed
   - enums: JobPhase, PodPhase, Shutdown, FailureReason, ConfirmationAction
   - Invocation (owner/namespace/kubeconfig resolution)
@@ -22,6 +22,7 @@ from fournos.cli.commands import (
 )
 from fournos.cli.invocation import Invocation
 from fournos.cli.model import (
+    CLUSTERLESS,
     CommandFailed,
     ConfirmationAction,
     ConfirmationPrompt,
@@ -29,6 +30,7 @@ from fournos.cli.model import (
     ExecutionPod,
     FailureReason,
     FJob,
+    FJobFilters,
     FJobRow,
     JobPhase,
     LogStream,
@@ -38,6 +40,7 @@ from fournos.cli.model import (
 )
 
 __all__ = [
+    "CLUSTERLESS",
     "ClusterClient",
     "CommandFailed",
     "ConfirmationAction",
@@ -45,6 +48,7 @@ __all__ = [
     "DeletionApplied",
     "ExecutionPod",
     "FJob",
+    "FJobFilters",
     "FJobRow",
     "FailureReason",
     "Invocation",

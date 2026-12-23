@@ -39,11 +39,17 @@ external entity FJob {
     namespace: String
     owner: String?                -- spec.owner
     phase: JobPhase
-    cluster: String?              -- status.cluster
+    cluster: String?              -- status.cluster; "[clusterless]" for
+                                  -- clusterless jobs once Admitted (they
+                                  -- bypass Kueue)
     pipeline_run: String?         -- status.pipelineRun
     dashboard_url: String?        -- status.dashboardURL
     created_at: Timestamp
     shutdown: Shutdown?           -- spec.shutdown, set by shutdown requests
+    project: String?              -- spec.executionEngine.<engine>.project
+                                  -- (the top-level key is the engine name,
+                                  -- e.g. forge; its config carries project)
+    clusterless: Boolean          -- spec.clusterless
 }
 
 -- Any namespaced resource the controller creates on behalf of a FournosJob

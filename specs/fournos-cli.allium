@@ -4,9 +4,10 @@
 -- Scope: The fournos CLI — configuration and identity resolution, FournosJob
 --        and pod lookup, log streaming, and lifecycle actions. The CLI is a
 --        replacement for `oc` for day-to-day interaction with FournosJobs.
--- Includes: owner/namespace/kubeconfig resolution precedence; get fjobs
---        (all, by owner, single job); get pods; watch mode; logs (addressed
---        by fjob or by pod); stop; terminate; delete; confirmation flow
+-- Includes: owner/namespace/kubeconfig resolution precedence; get fjob[s]
+--        (all, by owner, single job; narrowed by phase, cluster, age and
+--        project filters); get pods; watch mode; logs (addressed by fjob or
+--        by pod); stop; terminate; delete; confirmation flow; oc passthrough
 -- Excludes: job submission (oc create -f remains the way to submit); edit;
 --        cluster-side labelling (cluster-resources.allium)
 -- Dependencies: cluster-resources.allium (FJob, ExecutionPod, owner labels)
@@ -35,7 +36,10 @@ enum ConfirmationAction { shutdown | delete }
 --   combined with -C in logs. The name never reaches the cluster.
 -- forbidden / cluster_error: cross-cutting — any command whose cluster
 --   request is rejected (403) or fails (any other API error) fails with
---   these; the hint carries the server's message.
+--   these; the hint carries the server's message. A cluster that cannot
+--   be reached at all (name resolution, refused, timed out — e.g. the
+--   operator is off the VPN) is also cluster_error; the hint names the
+--   API server and points at the network/VPN connection instead.
 
 ------------------------------------------------------------
 -- Entities and Variants
@@ -66,6 +70,17 @@ entity CliInvocation {
     resolved_namespace: namespace_flag ?? config_file_namespace ?? env_namespace ?? context_namespace
     resolved_kubeconfig: kubeconfig_flag ?? config_file_kubeconfig ?? default_kubeconfig
 }
+
+-- Narrowing filters of get fjobs, carried by the request like owner_filter:
+-- phases is the set of phase flags given (one flag per JobPhase: --running,
+-- --failed, ..., OR-combined); clusters are the repeatable --cluster values,
+-- where "-" names clusterless jobs (spec.clusterless, or the
+-- "[clusterless]" status.cluster sentinel once Admitted); since is a
+-- timestamp from the --since grammar ('today' = local
+-- midnight, or <N><d|h|m|s> ago); project_filter matches the execution
+-- engine's project (--project). Each is null when its flag was not given,
+-- and the filters compose with (never replace) the owner scope: --running
+-- keeps the default mine scope unless --all opts out.
 
 -- One row of `fournos get fjobs` output.
 entity FJobRow {
@@ -125,18 +140,34 @@ entity LogStream {
     follow: Boolean
 }
 
+-- One delegated `fournos oc <args>` run. The CLI resolves the kubeconfig
+-- and namespace, hands everything else to oc verbatim, and returns oc's
+-- exit code; oc owns the request — the CLI reads and writes no fournos
+-- state around it.
+entity OcCommandExecuted {
+    invocation: CliInvocation
+    args: List<String>             -- everything after `fournos oc`, verbatim
+}
+
 ------------------------------------------------------------
 -- Rules
 ------------------------------------------------------------
 
--- get fjobs [--all | --owner <owner>] [-w]
+-- get fjob[s] [--all | --owner <owner>] [filters] [-w]
 -- mine is the default scope: rows are filtered by the resolved owner unless
--- --all opts out. --owner always filters, whoever it names.
+-- --all opts out. --owner always filters, whoever it names. `get fjob` and
+-- `get fjobs` are the same command.
 
 rule ListAllFJobs {
-    when: GetFJobsRequested(invocation, all, owner_filter?, watch)
+    when: GetFJobsRequested(invocation, all, owner_filter?, phases?, clusters?, since?, project_filter?, watch)
     requires: all and owner_filter = null
     let selected = cluster/FJobs where namespace = invocation.resolved_namespace
+        and (phases = null or phase in phases)
+        and (clusters = null
+             or cluster in clusters
+             or ("-" in clusters and (clusterless or cluster = "[clusterless]")))
+        and (since = null or created_at >= since)
+        and (project_filter = null or project = project_filter)
     ensures:
         for fjob in selected:
             FJobRow.created(invocation: invocation, job: fjob)
@@ -146,10 +177,16 @@ rule ListAllFJobs {
 }
 
 rule ListFJobsByOwner {
-    when: GetFJobsRequested(invocation, all, owner_filter?, watch)
+    when: GetFJobsRequested(invocation, all, owner_filter?, phases?, clusters?, since?, project_filter?, watch)
     requires: not all or owner_filter != null
     let wanted_owner = owner_filter ?? invocation.resolved_owner
     let selected = cluster/FJobs where namespace = invocation.resolved_namespace
+        and (phases = null or phase in phases)
+        and (clusters = null
+             or cluster in clusters
+             or ("-" in clusters and (clusterless or cluster = "[clusterless]")))
+        and (since = null or created_at >= since)
+        and (project_filter = null or project = project_filter)
     ensures:
         if wanted_owner = null:
             CommandFailed.created(
@@ -164,11 +201,17 @@ rule ListFJobsByOwner {
                 FJobRow.created(invocation: invocation, job: fjob)
 }
 
--- get fjobs <name> — single-job get
+-- get fjob[s] <name> — single-job get
 
 rule ListOneFJob {
-    when: GetOneFJobRequested(invocation, fjob_name)
+    when: GetOneFJobRequested(invocation, fjob_name, phases?, clusters?, since?, project_filter?)
     let jobs = cluster/FJobs where name = fjob_name and namespace = invocation.resolved_namespace
+        and (phases = null or phase in phases)
+        and (clusters = null
+             or cluster in clusters
+             or ("-" in clusters and (clusterless or cluster = "[clusterless]")))
+        and (since = null or created_at >= since)
+        and (project_filter = null or project = project_filter)
     ensures:
         if jobs.count = 0:
             CommandFailed.created(
@@ -181,7 +224,9 @@ rule ListOneFJob {
             FJobRow.created(invocation: invocation, job: jobs.first)
     @guidance
         -- Single-job get mirrors `oc get fjob <name>`: the named job is shown
-        -- whoever owns it — no owner filtering applies.
+        -- whoever owns it — no owner filtering applies. The filter predicates
+        -- apply too: a named job that does not match them is reported as not
+        -- found, the way a label selector would.
 }
 
 -- get pods [fjob/<name>] [--all | --owner <owner>] [-w]
@@ -374,6 +419,24 @@ rule ApplyConfirmedDeletion {
     ensures: not exists prompt.job
 }
 
+-- fnos oc <args> — passthrough
+
+rule OcPassthrough {
+    when: OcPassthroughRequested(invocation, oc_args)
+    ensures: OcCommandExecuted.created(
+        invocation: invocation,
+        args: oc_args
+    )
+    @guidance
+        -- The CLI runs `oc -n <resolved namespace> <oc_args>` with KUBECONFIG
+        -- set to the resolved kubeconfig, so oc lands on the same cluster
+        -- and namespace the other commands use. The injected -n comes first,
+        -- so a flag repeated after `oc` wins over it (oc's last-flag-wins):
+        -- `fournos oc get pods -n other` and `-A` behave as typed. Common
+        -- flags before `oc` also resolve the context. oc's exit code becomes
+        -- the CLI's; oc missing from PATH is a one-line error (exit 127).
+}
+
 ------------------------------------------------------------
 -- Surfaces
 ------------------------------------------------------------
@@ -406,14 +469,15 @@ surface FournosCli {
             prompt.warns_foreign_job
 
     provides:
-        GetFJobsRequested(operator, all, owner_filter?, watch)
-        GetOneFJobRequested(operator, fjob_name)
+        GetFJobsRequested(operator, all, owner_filter?, phases?, clusters?, since?, project_filter?, watch)
+        GetOneFJobRequested(operator, fjob_name, phases?, clusters?, since?, project_filter?)
         GetPodsRequested(operator, fjob_name?, all, owner_filter?, watch)
         JobLogsRequested(operator, fjob_name, pod_name?, follow)
         PodLogsRequested(operator, pod_name, follow)
         JobShutdownRequested(operator, fjob_name, mode, assume_yes)
         JobDeletionRequested(operator, fjob_name, assume_yes)
         ConfirmationGiven(operator, prompt)
+        OcPassthroughRequested(operator, oc_args)
 }
 
 -- Name arguments carry a prefix: fjob/<name>, fj/<name>, pod/<name> (logs

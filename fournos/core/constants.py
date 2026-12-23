@@ -11,6 +11,10 @@ ANNOTATION_ORIGINAL_OWNER = "fournos.dev/original-owner"
 
 CLUSTER_SLOT_RESOURCE = "fournos/cluster-slot"
 MAX_CLUSTER_SLOTS = 100
+CLUSTERLESS_CLUSTER = "[clusterless]"
+"""status.cluster value for clusterless jobs (spec.clusterless: true) — set
+when the job bypasses Kueue and is Admitted directly. The CLI's
+``--cluster=-`` selects these jobs."""
 
 
 class Phase(StrEnum):

@@ -7,7 +7,11 @@ Verifies the argparse boundary matches the surface's provides contract
 
 from __future__ import annotations
 
+import argparse
+import subprocess
+import urllib3
 from pathlib import Path
+from types import SimpleNamespace
 
 from kubernetes.client import ApiException
 
@@ -16,10 +20,15 @@ from fournos.cli.main import (
     DEFAULT_CONFIG_FILE,
     _api_error,
     _build_invocation,
+    _connection_error,
+    _fjob_filters,
     _load_config_file,
+    _parse_since,
     build_parser,
+    main,
 )
 from fournos.cli.model import CommandFailed, FailureReason
+from fournos.core.constants import Phase
 
 from tests.unit.fakes import make_invocation
 
@@ -57,6 +66,59 @@ class TestParserSurface:
         args = build_parser().parse_args(["get", "fjobs", "--all", "-w"])
         assert args.all is True
         assert args.watch is True
+
+    def test_get_fjob_singular_is_the_same_command(self):
+        args = build_parser().parse_args(["get", "fjob"])
+        assert args.resource == "fjob"
+        assert args.func is build_parser().parse_args(["get", "fjobs"]).func
+
+    def test_phase_flags_collect(self):
+        args = build_parser().parse_args(["get", "fjobs", "--running", "--failed"])
+        assert args.phases == [Phase.RUNNING, Phase.FAILED]
+
+    def test_phase_flag_for_every_phase(self):
+        from fournos.core.constants import Phase as AllPhases
+
+        for phase in AllPhases:
+            args = build_parser().parse_args(
+                ["get", "fjobs", f"--{phase.value.lower()}"]
+            )
+            assert args.phases == [phase]
+
+    def test_cluster_flag_is_repeatable(self):
+        args = build_parser().parse_args(
+            ["get", "fjobs", "--cluster", "cluster-1", "--cluster", "-"]
+        )
+        assert args.cluster == ["cluster-1", "-"]
+
+    def test_project_flag(self):
+        args = build_parser().parse_args(["get", "fjobs", "--project", "llmd"])
+        assert args.project == "llmd"
+
+    def test_filters_default_to_empty(self):
+        args = build_parser().parse_args(["get", "fjobs"])
+        assert _fjob_filters(args) is None
+
+    def test_filters_collect_all_flags(self):
+        args = build_parser().parse_args(
+            [
+                "get",
+                "fjobs",
+                "--running",
+                "--cluster",
+                "cluster-1",
+                "--since",
+                "2d",
+                "--project",
+                "llmd",
+            ]
+        )
+        filters = _fjob_filters(args)
+        assert filters is not None
+        assert filters.phases == {Phase.RUNNING}
+        assert filters.clusters == ("cluster-1",)
+        assert filters.since is not None
+        assert filters.project == "llmd"
 
     def test_get_fjobs_watch_defaults_off(self):
         args = build_parser().parse_args(["get", "fjobs"])
@@ -135,6 +197,71 @@ class TestApiErrorHandling:
         assert code == 1
         assert "error: cluster error" in capsys.readouterr().err
 
+
+class TestConnectionErrorHandling:
+    """An unreachable cluster (VPN down, DNS failure) — one line, no traceback."""
+
+    @staticmethod
+    def _dns_failure(host: str = "api.ocp4.intlab.redhat.com"):
+        # what urllib3 raises when the API server host doesn't resolve
+        pool = SimpleNamespace(host=host, port=6443)
+        reason = urllib3.exceptions.NameResolutionError(
+            host, None, OSError(-2, "Name or service not known")
+        )
+        return urllib3.exceptions.MaxRetryError(
+            pool, "/apis/fournos.dev/v1/...", reason
+        )
+
+    @staticmethod
+    def _args():
+        return build_parser().parse_args(["logs", "fjob/myjob"])
+
+    def test_dns_failure_is_one_line_cluster_error(self, capsys):
+        code = _connection_error(self._args(), self._dns_failure())
+        assert code == 1
+        err = capsys.readouterr().err
+        assert "error: cluster error" in err
+        assert "cannot reach the cluster API server 'api.ocp4.intlab.redhat.com'" in err
+        assert "name resolution failed" in err
+        assert "Traceback" not in err
+
+    def test_hint_points_at_the_network(self, capsys):
+        _connection_error(self._args(), self._dns_failure())
+        assert "check your network/VPN connection" in capsys.readouterr().err
+
+    def test_timeout_reason_is_named(self, capsys):
+        pool = SimpleNamespace(host="api.example.com", port=6443)
+        reason = urllib3.exceptions.TimeoutError("Read timed out.")
+        exc = urllib3.exceptions.MaxRetryError(pool, "/apis/...", reason)
+        code = _connection_error(self._args(), exc)
+        assert code == 1
+        err = capsys.readouterr().err
+        assert "connection timed out" in err
+        assert "api.example.com" in err
+
+    def test_error_without_pool_is_still_clean(self, capsys):
+        # e.g. ProtocolError raised mid-stream: no pool, no reason
+        exc = urllib3.exceptions.ProtocolError("Connection aborted.")
+        code = _connection_error(self._args(), exc)
+        assert code == 1
+        err = capsys.readouterr().err
+        assert "error: cluster error" in err
+        assert "Traceback" not in err
+
+    def test_main_maps_urllib3_errors_to_connection_error(self, capsys, monkeypatch):
+        """main() catches what escapes the kubernetes client and prints one line."""
+        from fournos.cli import main as main_module
+
+        def unreachable(*_args, **_kwargs):
+            raise self._dns_failure()
+
+        monkeypatch.setattr(main_module, "KubeClusterClient", unreachable)
+        code = main(["logs", "myjob"])
+        assert code == 1
+        err = capsys.readouterr().err
+        assert "error: cluster error" in err
+        assert "Traceback" not in err
+
     def test_common_flags_accepted_before_subcommand(self):
         args = build_parser().parse_args(
             [
@@ -182,6 +309,54 @@ class TestApiErrorHandling:
         assert args.namespace is None
         assert args.owner is None
         assert args.config == str(DEFAULT_CONFIG_FILE)
+
+
+class TestSinceParsing:
+    """--since grammar: 'today' (local midnight) or <N><d|h|m|s> ago."""
+
+    def test_today_is_local_midnight(self):
+        from datetime import datetime
+
+        parsed = _parse_since("today")
+        now = datetime.now().astimezone()
+        assert parsed <= now
+        assert parsed == now.replace(hour=0, minute=0, second=0, microsecond=0)
+        assert parsed == parsed.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    def test_duration_subtracts_from_now(self):
+        from datetime import datetime, timedelta
+
+        before = datetime.now().astimezone()
+        parsed = _parse_since("2d")
+        after = datetime.now().astimezone()
+        assert before - timedelta(days=2) - timedelta(seconds=1) <= parsed
+        assert parsed <= after - timedelta(days=2) + timedelta(seconds=1)
+
+    def test_accepts_hours_minutes_seconds(self):
+        assert _parse_since("12h").hour is not None
+        assert _parse_since("90m") is not None
+        assert _parse_since("30s") is not None
+
+    def test_is_case_insensitive(self):
+        assert _parse_since("12H") is not None
+
+    def test_invalid_value_raises_argument_type_error(self):
+        import pytest
+
+        with pytest.raises(argparse.ArgumentTypeError, match="today"):
+            _parse_since("yesterday")
+        with pytest.raises(argparse.ArgumentTypeError, match="2"):
+            _parse_since("2w")
+        with pytest.raises(argparse.ArgumentTypeError, match="12"):
+            _parse_since("12")
+
+    def test_invalid_since_is_a_usage_error(self, capsys):
+        import pytest
+
+        with pytest.raises(SystemExit) as excinfo:
+            build_parser().parse_args(["get", "fjobs", "--since", "two days"])
+        assert excinfo.value.code == 2
+        assert "invalid value 'two days'" in capsys.readouterr().err
 
 
 class TestConfigFile:

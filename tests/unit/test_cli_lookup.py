@@ -3,15 +3,24 @@ ListFJobsByOwner, ListAllExecutionPods, ListExecutionPodsFiltered, and the
 FournosCli surface exposure contract (row columns).
 
 Mine is the default scope: rows are filtered by the resolved owner unless
---all opts out; --owner always filters, whoever it names.
+--all opts out; --owner always filters, whoever it names. The narrowing
+filters (phases, clusters, since, project) compose with the owner scope.
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from fournos.cli import CommandFailed, FailureReason, JobPhase, PodPhase
-from fournos.cli.commands import list_fjob_rows, list_pod_rows
+from fournos.cli import (
+    CLUSTERLESS,
+    CommandFailed,
+    FailureReason,
+    FJobFilters,
+    JobPhase,
+    PodPhase,
+)
+from fournos.cli.commands import get_fjob_row, list_fjob_rows, list_pod_rows
+from fournos.core.constants import CLUSTERLESS_CLUSTER
 from tests.unit.fakes import FakeCluster, make_fjob, make_invocation, make_pod
 
 
@@ -79,6 +88,211 @@ class TestListFJobs:
         assert row.shown_cluster == "cluster-1"
         # derived age: about two hours, allow scheduling slack
         assert timedelta(hours=1.9) < row.shown_age < timedelta(hours=2.1)
+
+
+class TestFJobFilters:
+    """The narrowing filters of get fjobs — specs/fournos-cli.allium rules
+    ListAllFJobs / ListFJobsByOwner / ListOneFJob predicate clauses."""
+
+    @staticmethod
+    def _cluster():
+        return FakeCluster(
+            fjobs=[
+                make_fjob("running-1", phase=JobPhase.RUNNING, cluster="cluster-1"),
+                make_fjob("failed-1", phase=JobPhase.FAILED, cluster="cluster-1"),
+                make_fjob(
+                    "clusterless-1",
+                    phase=JobPhase.RUNNING,
+                    cluster=CLUSTERLESS_CLUSTER,
+                    clusterless=True,
+                ),
+                # a cluster job still waiting for admission: no cluster yet,
+                # but not clusterless
+                make_fjob("pending-1", phase=JobPhase.PENDING, cluster=None),
+                make_fjob(
+                    "old-succeeded",
+                    phase=JobPhase.SUCCEEDED,
+                    cluster="cluster-2",
+                    created_at=datetime.now(UTC) - timedelta(days=8),
+                ),
+                make_fjob(
+                    "proj-1",
+                    phase=JobPhase.RUNNING,
+                    cluster="cluster-2",
+                    project="llmd",
+                ),
+            ]
+        )
+
+    def test_phase_filter(self):
+        rows = list_fjob_rows(
+            self._cluster(),
+            make_invocation(),
+            all_jobs=True,
+            filters=FJobFilters(phases=frozenset({JobPhase.RUNNING})),
+        )
+        assert sorted(r.shown_name for r in rows) == [
+            "clusterless-1",
+            "proj-1",
+            "running-1",
+        ]
+
+    def test_phase_flags_combine_with_or(self):
+        rows = list_fjob_rows(
+            self._cluster(),
+            make_invocation(),
+            all_jobs=True,
+            filters=FJobFilters(phases=frozenset({JobPhase.RUNNING, JobPhase.FAILED})),
+        )
+        assert sorted(r.shown_name for r in rows) == [
+            "clusterless-1",
+            "failed-1",
+            "proj-1",
+            "running-1",
+        ]
+
+    def test_cluster_filter(self):
+        rows = list_fjob_rows(
+            self._cluster(),
+            make_invocation(),
+            all_jobs=True,
+            filters=FJobFilters(clusters=("cluster-1",)),
+        )
+        assert sorted(r.shown_name for r in rows) == ["failed-1", "running-1"]
+
+    def test_cluster_dash_selects_clusterless_jobs(self):
+        rows = list_fjob_rows(
+            self._cluster(),
+            make_invocation(),
+            all_jobs=True,
+            filters=FJobFilters(clusters=(CLUSTERLESS,)),
+        )
+        assert [r.shown_name for r in rows] == ["clusterless-1"]
+
+    def test_cluster_dash_matches_the_status_sentinel_alone(self):
+        cluster = FakeCluster(fjobs=[make_fjob("sentinel-1", cluster=CLUSTERLESS_CLUSTER)])
+        rows = list_fjob_rows(
+            cluster,
+            make_invocation(),
+            all_jobs=True,
+            filters=FJobFilters(clusters=(CLUSTERLESS,)),
+        )
+        assert [r.shown_name for r in rows] == ["sentinel-1"]
+
+    def test_cluster_dash_matches_pre_admission_clusterless_jobs(self):
+        # spec.clusterless with no status.cluster yet (not Admitted)
+        cluster = FakeCluster(fjobs=[make_fjob("early-1", cluster=None, clusterless=True)])
+        rows = list_fjob_rows(
+            cluster,
+            make_invocation(),
+            all_jobs=True,
+            filters=FJobFilters(clusters=(CLUSTERLESS,)),
+        )
+        assert [r.shown_name for r in rows] == ["early-1"]
+
+    def test_cluster_dash_does_not_match_jobs_awaiting_a_cluster(self):
+        # no cluster yet because admission hasn't happened — not clusterless
+        cluster = FakeCluster(
+            fjobs=[make_fjob("waiting-1", cluster=None, clusterless=False)]
+        )
+        rows = list_fjob_rows(
+            cluster,
+            make_invocation(),
+            all_jobs=True,
+            filters=FJobFilters(clusters=(CLUSTERLESS,)),
+        )
+        assert rows == []
+
+    def test_cluster_dash_combines_with_named_clusters(self):
+        rows = list_fjob_rows(
+            self._cluster(),
+            make_invocation(),
+            all_jobs=True,
+            filters=FJobFilters(clusters=(CLUSTERLESS, "cluster-2")),
+        )
+        assert sorted(r.shown_name for r in rows) == [
+            "clusterless-1",
+            "old-succeeded",
+            "proj-1",
+        ]
+
+    def test_since_filter(self):
+        rows = list_fjob_rows(
+            self._cluster(),
+            make_invocation(),
+            all_jobs=True,
+            filters=FJobFilters(since=datetime.now(UTC) - timedelta(days=1)),
+        )
+        assert "old-succeeded" not in [r.shown_name for r in rows]
+        assert "running-1" in [r.shown_name for r in rows]
+
+    def test_since_excludes_jobs_without_creation_time(self):
+        bare = FakeCluster(
+            fjobs=[make_fjob("no-ts", created_at=None, cluster="cluster-1")]
+        )
+        rows = list_fjob_rows(
+            bare,
+            make_invocation(),
+            all_jobs=True,
+            filters=FJobFilters(since=datetime.now(UTC) - timedelta(days=1)),
+        )
+        assert rows == []
+
+    def test_project_filter(self):
+        rows = list_fjob_rows(
+            self._cluster(),
+            make_invocation(),
+            all_jobs=True,
+            filters=FJobFilters(project="llmd"),
+        )
+        assert [r.shown_name for r in rows] == ["proj-1"]
+
+    def test_filters_compose_with_owner_scope(self):
+        cluster = FakeCluster(
+            fjobs=[
+                make_fjob("mine-running", phase=JobPhase.RUNNING),
+                make_fjob("mine-failed", phase=JobPhase.FAILED),
+                make_fjob("bobs-running", owner="bob", phase=JobPhase.RUNNING),
+            ]
+        )
+        rows = list_fjob_rows(
+            cluster,
+            make_invocation(),
+            filters=FJobFilters(phases=frozenset({JobPhase.RUNNING})),
+        )
+        assert [r.shown_name for r in rows] == ["mine-running"]
+
+    def test_all_filters_intersect(self):
+        rows = list_fjob_rows(
+            self._cluster(),
+            make_invocation(),
+            all_jobs=True,
+            filters=FJobFilters(
+                phases=frozenset({JobPhase.RUNNING}),
+                clusters=("cluster-2",),
+                project="llmd",
+            ),
+        )
+        assert [r.shown_name for r in rows] == ["proj-1"]
+
+    def test_single_get_applies_the_same_predicates(self):
+        result = get_fjob_row(
+            self._cluster(),
+            make_invocation(),
+            "running-1",
+            filters=FJobFilters(phases=frozenset({JobPhase.FAILED})),
+        )
+        assert isinstance(result, CommandFailed)
+        assert result.reason is FailureReason.FJOB_NOT_FOUND
+
+    def test_single_get_with_matching_filters_shows_the_job(self):
+        result = get_fjob_row(
+            self._cluster(),
+            make_invocation(),
+            "running-1",
+            filters=FJobFilters(phases=frozenset({JobPhase.RUNNING})),
+        )
+        assert result.shown_name == "running-1"
 
 
 class TestListPods:
