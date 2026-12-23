@@ -7,12 +7,14 @@
   fournos stop FJOB [--yes]
   fournos terminate FJOB
   fournos delete FJOB [--yes]
+  fournos oc [ARGS]...
 
 FJOB arguments accept a bare name or a ``fjob/name`` prefix; ``logs`` also
 accepts ``pod/<name>`` to stream one pod directly. ``get fjob`` and
 ``get fjobs`` are the same command; phase flags are one per phase
 (``--running``, ``--failed``, ...) and combine; ``--cluster=-`` selects
-jobs without an assigned cluster.
+clusterless jobs. ``oc`` forwards everything after it to
+oc, in the resolved kubeconfig and namespace.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import getpass
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
@@ -273,6 +276,30 @@ def _run_get_pods(args) -> int:
     return refresh()
 
 
+def _run_oc(args) -> int:
+    """Delegation to oc — specs/fournos-cli.allium rule OcPassthrough.
+
+    Everything after `fournos oc` reaches oc verbatim. The CLI prepends
+    ``-n <resolved namespace>`` and exports ``KUBECONFIG=<resolved
+    kubeconfig>`` so oc lands on the same cluster/namespace the other
+    commands use; a flag repeated after ``oc`` wins over the injected one
+    (oc's last-flag-wins), so ``fournos oc get pods -n other`` and ``-A``
+    behave as typed.
+    """
+    invocation = _build_invocation(args)
+    cmd = ["oc", "-n", invocation.resolved_namespace, *args.oc_args]
+    env = {**os.environ, "KUBECONFIG": invocation.resolved_kubeconfig}
+    try:
+        completed = subprocess.run(cmd, env=env)
+    except FileNotFoundError:
+        print("error: oc not found on PATH", file=sys.stderr)
+        return 127
+    if completed.returncode < 0:
+        # killed by a signal: report it shell-style (128 + signum)
+        return 128 - completed.returncode
+    return completed.returncode
+
+
 def _run_logs(args) -> int:
     invocation = _build_invocation(args)
     cluster = KubeClusterClient(invocation.resolved_kubeconfig)
@@ -513,6 +540,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_flags(logs)
     logs.set_defaults(func=_run_logs)
+
+    # no common flags here: everything after `fournos oc` must reach oc
+    # verbatim (flags included), so the subparser declares nothing it could
+    # intercept. Common flags before `oc` still resolve the context.
+    oc = sub.add_parser(
+        "oc", help="run oc with the CLI's resolved kubeconfig and namespace"
+    )
+    oc.add_argument(
+        "oc_args", nargs=argparse.REMAINDER, metavar="ARGS", help=argparse.SUPPRESS
+    )
+    oc.set_defaults(func=_run_oc)
 
     stop = sub.add_parser("stop", help="graceful shutdown (runs finally tasks)")
     stop.add_argument("fjob", help="FournosJob name")

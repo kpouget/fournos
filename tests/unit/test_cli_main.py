@@ -24,6 +24,7 @@ from fournos.cli.main import (
     _fjob_filters,
     _load_config_file,
     _parse_since,
+    _run_oc,
     build_parser,
     main,
 )
@@ -309,6 +310,76 @@ class TestConnectionErrorHandling:
         assert args.namespace is None
         assert args.owner is None
         assert args.config == str(DEFAULT_CONFIG_FILE)
+
+
+class TestOcPassthrough:
+    """`fournos oc <args>` — specs/fournos-cli.allium rule OcPassthrough.
+
+    Args after `oc` reach oc verbatim; the CLI prepends -n <resolved
+    namespace> and exports KUBECONFIG, so oc lands where fnos lands."""
+
+    def test_args_after_oc_are_captured_verbatim(self):
+        args = build_parser().parse_args(["oc", "get", "pods", "-n", "other"])
+        assert args.oc_args == ["get", "pods", "-n", "other"]
+
+    def test_flags_after_oc_are_not_intercepted_by_fournos(self):
+        args = build_parser().parse_args(
+            ["oc", "get", "pods", "--all-namespaces", "--kubeconfig", "/tmp/x"]
+        )
+        assert args.oc_args == [
+            "get",
+            "pods",
+            "--all-namespaces",
+            "--kubeconfig",
+            "/tmp/x",
+        ]
+
+    def test_common_flags_before_oc_still_resolve_the_context(self):
+        args = build_parser().parse_args(["-n", "ns", "oc", "get", "pods"])
+        assert args.namespace == "ns"
+        assert args.oc_args == ["get", "pods"]
+
+    @staticmethod
+    def _recording_run(monkeypatch, returncode=0):
+        recorded = {}
+
+        class Completed:
+            pass
+
+        def fake_run(cmd, env=None):
+            recorded["cmd"] = cmd
+            recorded["env"] = env
+            completed = Completed()
+            completed.returncode = returncode
+            return completed
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        return recorded
+
+    def test_runs_oc_in_the_resolved_namespace_and_kubeconfig(self, monkeypatch):
+        recorded = self._recording_run(monkeypatch)
+        args = build_parser().parse_args(
+            ["-n", "ns", "--kubeconfig", "/tmp/kc", "oc", "get", "pods"]
+        )
+        assert _run_oc(args) == 0
+        assert recorded["cmd"] == ["oc", "-n", "ns", "get", "pods"]
+        assert recorded["env"]["KUBECONFIG"] == "/tmp/kc"
+
+    def test_oc_exit_code_passes_through(self, monkeypatch):
+        self._recording_run(monkeypatch, returncode=2)
+        args = build_parser().parse_args(["oc", "get", "pods"])
+        assert _run_oc(args) == 2
+
+    def test_missing_oc_is_a_clean_error(self, monkeypatch, capsys):
+        def missing(*_a, **_k):
+            raise FileNotFoundError("oc")
+
+        monkeypatch.setattr(subprocess, "run", missing)
+        args = build_parser().parse_args(["oc", "get", "pods"])
+        assert _run_oc(args) == 127
+        err = capsys.readouterr().err
+        assert "error: oc not found on PATH" in err
+        assert "Traceback" not in err
 
 
 class TestSinceParsing:
